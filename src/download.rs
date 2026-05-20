@@ -34,7 +34,6 @@ pub struct DownloadConfig {
     pub output_dir: PathBuf,
     pub concurrency: usize,
     pub skip_prompt: bool,
-    pub token: Option<LoginToken>,
 }
 
 /// 单曲下载（通过 ID）。
@@ -42,25 +41,23 @@ pub async fn download_single(
     client: Arc<MusicClient>,
     id: &str,
     config: &DownloadConfig,
+    token: Option<LoginToken>,
 ) -> anyhow::Result<()> {
-    let detail_req = client
+    let songs = client
         .detail()
         .song()
         .id(id)
-        .platform(config.platform);
-    let songs = if let Some(ref t) = config.token {
-        detail_req.login(auth::token_ref(t)).send().await
-    } else {
-        detail_req.send().await
-    }
-    .context("获取歌曲详情失败")?;
+        .platform(config.platform)
+        .send()
+        .await
+        .context("获取歌曲详情失败")?;
 
     if songs.songs.is_empty() {
         anyhow::bail!("未找到歌曲: {}", id);
     }
 
     let output_dir = create_output_dir(&config.output_dir, None);
-    download_songs(client, &songs.songs, config, &output_dir).await
+    download_songs(client, &songs.songs, config, &output_dir, token).await
 }
 
 /// 专辑/歌单下载（通过 ID）。
@@ -69,33 +66,28 @@ pub async fn download_collection(
     id: &str,
     is_playlist: bool,
     config: &DownloadConfig,
+    token: Option<LoginToken>,
 ) -> anyhow::Result<()> {
     let (name, songs) = if is_playlist {
         let id_u64: u64 = id.parse().context("歌单 ID 必须是数字")?;
-        let req = client
+        let detail = client
             .detail()
             .playlist()
             .id(id_u64)
-            .platform(config.platform);
-        let detail = if let Some(ref t) = config.token {
-            req.login(auth::token_ref(t)).send().await
-        } else {
-            req.send().await
-        }
-        .context("获取歌单详情失败")?;
+            .platform(config.platform)
+            .send()
+            .await
+            .context("获取歌单详情失败")?;
         (detail.name, detail.songs)
     } else {
-        let req = client
+        let detail = client
             .detail()
             .album()
             .id(id)
-            .platform(config.platform);
-        let detail = if let Some(ref t) = config.token {
-            req.login(auth::token_ref(t)).send().await
-        } else {
-            req.send().await
-        }
-        .context("获取专辑详情失败")?;
+            .platform(config.platform)
+            .send()
+            .await
+            .context("获取专辑详情失败")?;
         (detail.name, detail.songs)
     };
 
@@ -142,7 +134,7 @@ pub async fn download_collection(
         anyhow::bail!("用户取消下载");
     }
 
-    download_songs(client, &songs, config, &output_dir).await
+    download_songs(client, &songs, config, &output_dir, token).await
 }
 
 /// 核心：并行下载歌曲列表。
@@ -151,6 +143,7 @@ async fn download_songs(
     songs: &[Song],
     config: &DownloadConfig,
     output_dir: &Path,
+    token: Option<LoginToken>,
 ) -> anyhow::Result<()> {
     let total = songs.len();
     let progress = Arc::new(DownloadProgress::new(total as u64));
@@ -163,7 +156,7 @@ async fn download_songs(
         let song = song.clone();
         let platform = config.platform;
         let quality = config.quality.clone();
-        let token = config.token.clone();
+        let token = token.clone();
         let output_dir = output_dir.to_path_buf();
         let sem = Arc::clone(&semaphore);
         let progress = Arc::clone(&progress);
@@ -280,13 +273,14 @@ async fn download_one(
 
     // 4. 获取歌词
     pb.set_message("获取歌词...");
-    let lyric_req = client.playback().lyric().id(&song.id).platform(platform);
-    let lyric = if let Some(ref t) = token {
-        lyric_req.login(auth::token_ref(t)).send().await
-    } else {
-        lyric_req.send().await
-    }
-    .ok();
+    let lyric = client
+        .playback()
+        .lyric()
+        .id(&song.id)
+        .platform(platform)
+        .send()
+        .await
+        .ok();
 
     if let Some(ref lyric) = lyric {
         if !lyric.lyric.is_empty() {

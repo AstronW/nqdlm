@@ -80,18 +80,17 @@ async fn run() -> anyhow::Result<()> {
                 output_dir: output,
                 concurrency: args.concurrency,
                 skip_prompt: args.skip_prompt,
-                token,
             };
 
             match resource_type {
                 ResourceType::Song => {
-                    download::download_single(client, &id, &config).await?;
+                    download::download_single(client, &id, &config, token).await?;
                 }
                 ResourceType::Album => {
-                    download::download_collection(client, &id, false, &config).await?;
+                    download::download_collection(client, &id, false, &config, token).await?;
                 }
                 ResourceType::Playlist => {
-                    download::download_collection(client, &id, true, &config).await?;
+                    download::download_collection(client, &id, true, &config, token).await?;
                 }
             }
         }
