@@ -6,7 +6,7 @@ use netease_qq_music_api::{
     MusicClient,
     models::{LoginToken, Platform, Song, SongQuality},
 };
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
@@ -27,17 +27,28 @@ static HTTP: LazyLock<reqwest::Client> = LazyLock::new(|| {
 
 const SONG_TIMEOUT: Duration = Duration::from_secs(600);
 
+/// 下载配置：将所有跨函数穿透的参数收敛到一个 struct。
+pub struct DownloadConfig {
+    pub platform: Platform,
+    pub quality: SongQuality,
+    pub output_dir: PathBuf,
+    pub concurrency: usize,
+    pub skip_prompt: bool,
+    pub token: Option<LoginToken>,
+}
+
 /// 单曲下载（通过 ID）。
 pub async fn download_single(
     client: Arc<MusicClient>,
     id: &str,
-    platform: Platform,
-    quality: SongQuality,
-    output: &Path,
-    token: Option<LoginToken>,
+    config: &DownloadConfig,
 ) -> anyhow::Result<()> {
-    let detail_req = client.detail().song().id(id).platform(platform);
-    let songs = if let Some(ref t) = token {
+    let detail_req = client
+        .detail()
+        .song()
+        .id(id)
+        .platform(config.platform);
+    let songs = if let Some(ref t) = config.token {
         detail_req.login(auth::token_ref(t)).send().await
     } else {
         detail_req.send().await
@@ -48,36 +59,25 @@ pub async fn download_single(
         anyhow::bail!("未找到歌曲: {}", id);
     }
 
-    let output_dir = create_output_dir(output, None);
-    download_songs(
-        client,
-        &songs.songs,
-        platform,
-        quality,
-        &output_dir,
-        1,
-        token,
-    )
-    .await
+    let output_dir = create_output_dir(&config.output_dir, None);
+    download_songs(client, &songs.songs, config, &output_dir).await
 }
 
 /// 专辑/歌单下载（通过 ID）。
-#[allow(clippy::too_many_arguments)]
 pub async fn download_collection(
     client: Arc<MusicClient>,
     id: &str,
-    platform: Platform,
-    quality: SongQuality,
-    output: &Path,
     is_playlist: bool,
-    concurrency: usize,
-    skip_prompt: bool,
-    token: Option<LoginToken>,
+    config: &DownloadConfig,
 ) -> anyhow::Result<()> {
     let (name, songs) = if is_playlist {
         let id_u64: u64 = id.parse().context("歌单 ID 必须是数字")?;
-        let req = client.detail().playlist().id(id_u64).platform(platform);
-        let detail = if let Some(ref t) = token {
+        let req = client
+            .detail()
+            .playlist()
+            .id(id_u64)
+            .platform(config.platform);
+        let detail = if let Some(ref t) = config.token {
             req.login(auth::token_ref(t)).send().await
         } else {
             req.send().await
@@ -85,8 +85,12 @@ pub async fn download_collection(
         .context("获取歌单详情失败")?;
         (detail.name, detail.songs)
     } else {
-        let req = client.detail().album().id(id).platform(platform);
-        let detail = if let Some(ref t) = token {
+        let req = client
+            .detail()
+            .album()
+            .id(id)
+            .platform(config.platform);
+        let detail = if let Some(ref t) = config.token {
             req.login(auth::token_ref(t)).send().await
         } else {
             req.send().await
@@ -96,12 +100,15 @@ pub async fn download_collection(
     };
 
     if songs.is_empty() {
-        anyhow::bail!("{} 中没有歌曲", if is_playlist { "歌单" } else { "专辑" });
+        anyhow::bail!(
+            "{} 中没有歌曲",
+            if is_playlist { "歌单" } else { "专辑" }
+        );
     }
 
     let prefix = if is_playlist { "playlist" } else { "album" };
     let dir_name = format!("{}-{}", prefix, sanitize_filename(&name));
-    let output_dir = create_output_dir(output, Some(&dir_name));
+    let output_dir = create_output_dir(&config.output_dir, Some(&dir_name));
 
     // 预览确认
     println!(
@@ -125,7 +132,7 @@ pub async fn download_collection(
         println!("  ... 及 {} 首", songs.len() - preview_count);
     }
 
-    if !skip_prompt
+    if !config.skip_prompt
         && !Confirm::new()
             .with_prompt(format!("开始下载 {} 首歌曲？", songs.len()))
             .default(true)
@@ -135,42 +142,29 @@ pub async fn download_collection(
         anyhow::bail!("用户取消下载");
     }
 
-    download_songs(
-        client,
-        &songs,
-        platform,
-        quality,
-        &output_dir,
-        concurrency,
-        token,
-    )
-    .await
+    download_songs(client, &songs, config, &output_dir).await
 }
 
 /// 核心：并行下载歌曲列表。
 async fn download_songs(
     client: Arc<MusicClient>,
     songs: &[Song],
-    platform: Platform,
-    quality: SongQuality,
+    config: &DownloadConfig,
     output_dir: &Path,
-    concurrency: usize,
-    token: Option<LoginToken>,
 ) -> anyhow::Result<()> {
     let total = songs.len();
     let progress = Arc::new(DownloadProgress::new(total as u64));
-    let semaphore = Arc::new(Semaphore::new(concurrency));
+    let semaphore = Arc::new(Semaphore::new(config.concurrency));
 
     let mut handles = tokio::task::JoinSet::new();
 
-    // 立即 spawn 所有任务，semaphore 在每个任务内部控制并发
-    // 进度条仅在获取到 semaphore permit 后才创建，只显示正在下载和已完成的歌曲
     for song in songs {
         let client = Arc::clone(&client);
         let song = song.clone();
-        let quality = quality.clone();
+        let platform = config.platform;
+        let quality = config.quality.clone();
+        let token = config.token.clone();
         let output_dir = output_dir.to_path_buf();
-        let token = token.clone();
         let sem = Arc::clone(&semaphore);
         let progress = Arc::clone(&progress);
 

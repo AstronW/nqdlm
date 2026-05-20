@@ -79,38 +79,24 @@ async fn run() -> anyhow::Result<()> {
 
             let client = Arc::new(client);
 
+            let config = download::DownloadConfig {
+                platform,
+                quality,
+                output_dir: output,
+                concurrency: args.concurrency,
+                skip_prompt: args.skip_prompt,
+                token,
+            };
+
             match resource_type {
                 ResourceType::Song => {
-                    download::download_single(client, &id, platform, quality, &output, token)
-                        .await?;
+                    download::download_single(client, &id, &config).await?;
                 }
                 ResourceType::Album => {
-                    download::download_collection(
-                        client,
-                        &id,
-                        platform,
-                        quality,
-                        &output,
-                        false,
-                        args.concurrency,
-                        args.skip_prompt,
-                        token,
-                    )
-                    .await?;
+                    download::download_collection(client, &id, false, &config).await?;
                 }
                 ResourceType::Playlist => {
-                    download::download_collection(
-                        client,
-                        &id,
-                        platform,
-                        quality,
-                        &output,
-                        true,
-                        args.concurrency,
-                        args.skip_prompt,
-                        token,
-                    )
-                    .await?;
+                    download::download_collection(client, &id, true, &config).await?;
                 }
             }
         }
