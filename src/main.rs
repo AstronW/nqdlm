@@ -9,7 +9,7 @@ mod url;
 
 use anyhow::Context;
 use clap::Parser;
-use cli::{CliArgs, Command, PlatformArg, ResourceTypeArg};
+use cli::{CliArgs, Command, PlatformArg};
 use dialoguer::Select;
 use netease_qq_music_api::{
     MusicClient,
@@ -18,7 +18,7 @@ use netease_qq_music_api::{
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use url::parse_url;
+use url::{parse_url, ResourceType};
 
 #[tokio::main]
 async fn main() {
@@ -50,17 +50,12 @@ async fn run() -> anyhow::Result<()> {
             // URL 解析
             let (platform, resource_type, id) = if let Some((p, t, id)) = parse_url(input) {
                 let platform = into_api_platform(p);
-                let resource_type = into_resource_type(t);
-                (platform, resource_type, id)
+                (platform, t, id)
             } else if let (Some(platform), Some(resource_type)) =
                 (args.platform, args.resource_type)
             {
                 // 显式参数回退
-                (
-                    Platform::from(platform),
-                    into_resource_type_from_arg(resource_type),
-                    input.to_string(),
-                )
+                (Platform::from(platform), resource_type, input.to_string())
             } else {
                 anyhow::bail!("无法解析 URL，请提供 --platform 和 --type 参数");
             };
@@ -105,13 +100,6 @@ async fn run() -> anyhow::Result<()> {
     Ok(())
 }
 
-#[derive(Debug)]
-enum ResourceType {
-    Song,
-    Album,
-    Playlist,
-}
-
 fn resolve_platform(arg: Option<PlatformArg>) -> Option<Platform> {
     match arg {
         Some(p) => Some(Platform::from(p)),
@@ -139,18 +127,3 @@ fn into_api_platform(p: url::Platform) -> Platform {
     }
 }
 
-fn into_resource_type(t: url::ResourceType) -> ResourceType {
-    match t {
-        url::ResourceType::Song => ResourceType::Song,
-        url::ResourceType::Album => ResourceType::Album,
-        url::ResourceType::Playlist => ResourceType::Playlist,
-    }
-}
-
-fn into_resource_type_from_arg(t: ResourceTypeArg) -> ResourceType {
-    match t {
-        ResourceTypeArg::Song => ResourceType::Song,
-        ResourceTypeArg::Album => ResourceType::Album,
-        ResourceTypeArg::Playlist => ResourceType::Playlist,
-    }
-}

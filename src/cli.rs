@@ -1,6 +1,8 @@
 use clap::{Parser, Subcommand, ValueEnum};
 use netease_qq_music_api::models::SongQuality;
 
+use crate::url::ResourceType;
+
 #[derive(Parser)]
 #[command(name = "nqdlm", about = "网易云音乐与 QQ 音乐下载工具")]
 pub struct CliArgs {
@@ -17,7 +19,7 @@ pub struct CliArgs {
 
     /// 资源类型
     #[arg(short = 'T', long, value_enum)]
-    pub resource_type: Option<ResourceTypeArg>,
+    pub resource_type: Option<ResourceType>,
 
     /// 音质
     #[arg(short, long, value_enum, default_value_t = SongQualityArg::Lossless)]
@@ -50,13 +52,6 @@ pub enum Command {
 pub enum PlatformArg {
     Netease,
     Tencent,
-}
-
-#[derive(Clone, Copy, Debug, ValueEnum)]
-pub enum ResourceTypeArg {
-    Song,
-    Album,
-    Playlist,
 }
 
 #[derive(Clone, Copy, ValueEnum)]

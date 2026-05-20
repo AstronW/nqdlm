@@ -1,3 +1,4 @@
+use clap::ValueEnum;
 use regex::Regex;
 use std::sync::LazyLock;
 
@@ -8,7 +9,7 @@ static TENCENT_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)y\.qq\.com/n/ryqq_v2/(songDetail|albumDetail|playlist)/([\w]+)").unwrap()
 });
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub enum ResourceType {
     Song,
     Album,
