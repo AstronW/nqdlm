@@ -46,6 +46,11 @@ pub enum Command {
         #[arg(short, long, value_enum)]
         platform: Option<PlatformArg>,
     },
+    /// 生成 Shell 补全脚本
+    Completions {
+        /// Shell 类型
+        shell: clap_complete::Shell,
+    },
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]

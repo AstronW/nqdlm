@@ -7,7 +7,8 @@ mod qr;
 mod url;
 
 use anyhow::Context;
-use clap::Parser;
+use clap::{CommandFactory, Parser};
+use clap_complete::generate;
 use cli::{CliArgs, Command, PlatformArg};
 use dialoguer::Select;
 use netease_qq_music_api::{
@@ -42,6 +43,10 @@ async fn run() -> anyhow::Result<()> {
                 Platform::Tencent => credentials.tencent = Some(token),
             }
             auth::save_credentials(&credentials)?;
+        }
+        Some(Command::Completions { shell }) => {
+            let mut cmd = CliArgs::command();
+            generate(*shell, &mut cmd, "nqdlm", &mut std::io::stdout());
         }
         None => {
             let input = args.input.as_deref().context("请提供 URL 或 ID")?;
