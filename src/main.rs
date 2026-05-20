@@ -1,6 +1,5 @@
 mod auth;
 mod cli;
-mod display;
 mod download;
 mod file;
 mod metadata;

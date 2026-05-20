@@ -1,19 +1,18 @@
 use anyhow::Context;
 use dialoguer::Confirm;
 use futures_util::StreamExt;
-use indicatif::ProgressBar;
+use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
 use netease_qq_music_api::{
     MusicClient,
     models::{LoginToken, Platform, Song, SongQuality},
 };
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::Semaphore;
 
 use crate::auth;
-use crate::display::DownloadProgress;
 use crate::file::{create_output_dir, dedup_path, detect_extension, sanitize_filename};
 use crate::metadata;
 
@@ -26,6 +25,62 @@ static HTTP: LazyLock<reqwest::Client> = LazyLock::new(|| {
 });
 
 const SONG_TIMEOUT: Duration = Duration::from_secs(600);
+
+struct DownloadProgress {
+    mp: MultiProgress,
+    overall: ProgressBar,
+    song_bars: Mutex<Vec<ProgressBar>>,
+}
+
+impl DownloadProgress {
+    fn new(total: u64) -> Self {
+        let mp = MultiProgress::new();
+        let overall = mp.add(ProgressBar::new(total));
+        overall.set_style(
+            ProgressStyle::default_bar()
+                .template(
+                    "{spinner:.green} [{elapsed_precise}] [{bar:40.cyan/blue}] {pos}/{len} 首 ({msg})",
+                )
+                .unwrap()
+                .progress_chars("#>-"),
+        );
+        overall.set_message("准备中...");
+
+        Self {
+            mp,
+            overall,
+            song_bars: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn add_song(&self, name: &str) -> ProgressBar {
+        let pb = self.mp.add(ProgressBar::new(0));
+        pb.set_style(
+            ProgressStyle::default_bar()
+                .template("  {spinner:.dim} [{bar:30.dim}] {bytes}/{total_bytes} {msg}")
+                .unwrap()
+                .progress_chars("=>-"),
+        );
+        pb.set_message(name.to_string());
+        self.song_bars.lock().unwrap().push(pb.clone());
+        pb
+    }
+
+    fn inc_completed(&self) {
+        self.overall.inc(1);
+    }
+
+    fn finish_all(&self) {
+        self.overall.finish_with_message("完成");
+        if let Ok(bars) = self.song_bars.lock() {
+            for pb in bars.iter() {
+                if !pb.is_finished() {
+                    pb.finish_and_clear();
+                }
+            }
+        }
+    }
+}
 
 /// 下载配置：将所有跨函数穿透的参数收敛到一个 struct。
 pub struct DownloadConfig {
