@@ -226,14 +226,14 @@ async fn download_songs(
             .await;
             match result {
                 Ok(Ok(_)) => DownloadResult::Success,
-                Ok(Err(e)) => {
-                    DownloadResult::Failure(song.name.clone(), song.id.clone(), format!("{:#}", e))
-                }
-                Err(_) => DownloadResult::Failure(
-                    song.name.clone(),
-                    song.id.clone(),
-                    "下载超时".to_string(),
-                ),
+                Ok(Err(e)) => DownloadResult::Failure {
+                    name: song.name.clone(),
+                    error: format!("{:#}", e),
+                },
+                Err(_) => DownloadResult::Failure {
+                    name: song.name.clone(),
+                    error: "下载超时".to_string(),
+                },
             }
         });
     }
@@ -248,11 +248,10 @@ async fn download_songs(
             }
             Err(e) => {
                 progress.inc_completed();
-                results.push(DownloadResult::Failure(
-                    String::from("(task)"),
-                    String::from(""),
-                    format!("任务异常: {:#}", e),
-                ));
+                results.push(DownloadResult::Failure {
+                    name: String::from("(task)"),
+                    error: format!("任务异常: {:#}", e),
+                });
             }
         }
     }
@@ -266,7 +265,7 @@ async fn download_songs(
         .collect();
     let failed: Vec<_> = results
         .iter()
-        .filter(|r| matches!(r, DownloadResult::Failure(..)))
+        .filter(|r| matches!(r, DownloadResult::Failure { .. }))
         .collect();
 
     println!("\n下载完成: {}/{} 成功", success.len(), total);
@@ -274,8 +273,8 @@ async fn download_songs(
     if !failed.is_empty() {
         println!("{} 首失败:", failed.len());
         for f in &failed {
-            if let DownloadResult::Failure(name, _id, err) = f {
-                println!("  ✗ {} — {}", name, err);
+            if let DownloadResult::Failure { name, error, .. } = f {
+                println!("  ✗ {} — {}", name, error);
             }
         }
     }
@@ -347,6 +346,9 @@ async fn download_one(
     // 5. 下载封面（3 次重试）
     pb.set_message("下载封面...");
     let cover = download_cover_with_retries(&song.pic_url, 3).await;
+    if cover.is_none() {
+        pb.println("  ⚠ 封面下载失败（不影响音频下载）");
+    }
 
     // 6. 嵌入元数据（spawn_blocking 避免阻塞 async runtime）
     pb.set_message("写入元数据...");
@@ -430,7 +432,7 @@ fn artist_str(song: &Song) -> String {
 
 enum DownloadResult {
     Success,
-    Failure(String, String, String),
+    Failure { name: String, error: String },
 }
 
 #[cfg(test)]
