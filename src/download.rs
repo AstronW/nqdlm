@@ -1,20 +1,21 @@
 use anyhow::Context;
 use dialoguer::Confirm;
 use futures_util::StreamExt;
-use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
+use indicatif::ProgressBar;
 use netease_qq_music_api::{
     MusicClient,
     models::{LoginToken, Platform, Song, SongQuality},
 };
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock, Mutex};
-use std::time::Duration;
+use std::sync::{Arc, LazyLock};
+use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::Semaphore;
 
 use crate::auth;
-use crate::file::{create_output_dir, dedup_path, detect_extension, sanitize_filename};
+use crate::file::{create_output_dir, detect_extension, sanitize_filename};
 use crate::metadata;
+use crate::progress::{DownloadProgress, truncate_song_message};
 
 static HTTP: LazyLock<reqwest::Client> = LazyLock::new(|| {
     reqwest::Client::builder()
@@ -25,62 +26,8 @@ static HTTP: LazyLock<reqwest::Client> = LazyLock::new(|| {
 });
 
 const SONG_TIMEOUT: Duration = Duration::from_secs(600);
-
-struct DownloadProgress {
-    mp: MultiProgress,
-    overall: ProgressBar,
-    song_bars: Mutex<Vec<ProgressBar>>,
-}
-
-impl DownloadProgress {
-    fn new(total: u64) -> Self {
-        let mp = MultiProgress::new();
-        let overall = mp.add(ProgressBar::new(total));
-        overall.set_style(
-            ProgressStyle::default_bar()
-                .template(
-                    "{spinner:.green} [{elapsed_precise}] [{bar:40.cyan/blue}] {pos}/{len} 首 ({msg})",
-                )
-                .unwrap()
-                .progress_chars("#>-"),
-        );
-        overall.set_message("准备中...");
-
-        Self {
-            mp,
-            overall,
-            song_bars: Mutex::new(Vec::new()),
-        }
-    }
-
-    fn add_song(&self, name: &str) -> ProgressBar {
-        let pb = self.mp.add(ProgressBar::new(0));
-        pb.set_style(
-            ProgressStyle::default_bar()
-                .template("  {spinner:.dim} [{bar:30.dim}] {bytes}/{total_bytes} {msg}")
-                .unwrap()
-                .progress_chars("=>-"),
-        );
-        pb.set_message(name.to_string());
-        self.song_bars.lock().unwrap().push(pb.clone());
-        pb
-    }
-
-    fn inc_completed(&self) {
-        self.overall.inc(1);
-    }
-
-    fn finish_all(&self) {
-        self.overall.finish_with_message("完成");
-        if let Ok(bars) = self.song_bars.lock() {
-            for pb in bars.iter() {
-                if !pb.is_finished() {
-                    pb.finish_and_clear();
-                }
-            }
-        }
-    }
-}
+const DOWNLOAD_PROGRESS_INTERVAL: Duration = Duration::from_millis(120);
+const DOWNLOAD_PROGRESS_BYTE_STEP: u64 = 512 * 1024;
 
 /// 下载配置：将所有跨函数穿透的参数收敛到一个 struct。
 pub struct DownloadConfig {
@@ -89,6 +36,7 @@ pub struct DownloadConfig {
     pub output_dir: PathBuf,
     pub concurrency: usize,
     pub skip_prompt: bool,
+    pub save_lrc: bool,
 }
 
 /// 单曲下载（通过 ID）。
@@ -147,10 +95,7 @@ pub async fn download_collection(
     };
 
     if songs.is_empty() {
-        anyhow::bail!(
-            "{} 中没有歌曲",
-            if is_playlist { "歌单" } else { "专辑" }
-        );
+        anyhow::bail!("{} 中没有歌曲", if is_playlist { "歌单" } else { "专辑" });
     }
 
     let prefix = if is_playlist { "playlist" } else { "album" };
@@ -211,6 +156,7 @@ async fn download_songs(
         let song = song.clone();
         let platform = config.platform;
         let quality = config.quality.clone();
+        let save_lrc = config.save_lrc;
         let token = token.clone();
         let output_dir = output_dir.to_path_buf();
         let sem = Arc::clone(&semaphore);
@@ -221,11 +167,31 @@ async fn download_songs(
             let pb = progress.add_song(&format!("{} - {}", song.name, artist_str(&song)));
             let result = tokio::time::timeout(
                 SONG_TIMEOUT,
-                download_one(client, &song, platform, quality, &output_dir, &pb, token),
+                download_one(
+                    client,
+                    &song,
+                    platform,
+                    quality,
+                    &output_dir,
+                    &pb,
+                    token,
+                    save_lrc,
+                ),
             )
             .await;
-            match result {
-                Ok(Ok(_)) => DownloadResult::Success,
+            let download_result = match result {
+                Ok(Ok(outcome)) => {
+                    if outcome.skipped {
+                        DownloadResult::Skipped {
+                            name: outcome.display_name,
+                        }
+                    } else {
+                        DownloadResult::Success {
+                            name: outcome.display_name,
+                            cover_missing: outcome.cover_missing,
+                        }
+                    }
+                }
                 Ok(Err(e)) => DownloadResult::Failure {
                     name: song.name.clone(),
                     error: format!("{:#}", e),
@@ -234,7 +200,8 @@ async fn download_songs(
                     name: song.name.clone(),
                     error: "下载超时".to_string(),
                 },
-            }
+            };
+            (pb, download_result)
         });
     }
 
@@ -242,8 +209,9 @@ async fn download_songs(
     let mut results: Vec<DownloadResult> = Vec::with_capacity(total);
     while let Some(result) = handles.join_next().await {
         match result {
-            Ok(r) => {
+            Ok((pb, r)) => {
                 progress.inc_completed();
+                progress.finish_song(&pb, r.progress_message());
                 results.push(r);
             }
             Err(e) => {
@@ -261,20 +229,54 @@ async fn download_songs(
     // 汇总
     let success: Vec<_> = results
         .iter()
-        .filter(|r| matches!(r, DownloadResult::Success))
+        .filter(|r| matches!(r, DownloadResult::Success { .. }))
         .collect();
     let failed: Vec<_> = results
         .iter()
         .filter(|r| matches!(r, DownloadResult::Failure { .. }))
         .collect();
+    let skipped: Vec<_> = results
+        .iter()
+        .filter(|r| matches!(r, DownloadResult::Skipped { .. }))
+        .collect();
+    let cover_missing: Vec<_> = results
+        .iter()
+        .filter(|r| {
+            matches!(
+                r,
+                DownloadResult::Success {
+                    cover_missing: true,
+                    ..
+                }
+            )
+        })
+        .collect();
 
-    println!("\n下载完成: {}/{} 成功", success.len(), total);
+    eprintln!("下载完成: {}/{} 成功", success.len(), total);
+
+    if !skipped.is_empty() {
+        eprintln!("{} 首跳过（文件已存在）:", skipped.len());
+        for s in &skipped {
+            if let DownloadResult::Skipped { name } = s {
+                eprintln!("  ⏭ {}", name);
+            }
+        }
+    }
 
     if !failed.is_empty() {
-        println!("{} 首失败:", failed.len());
+        eprintln!("{} 首失败:", failed.len());
         for f in &failed {
             if let DownloadResult::Failure { name, error, .. } = f {
-                println!("  ✗ {} — {}", name, error);
+                eprintln!("  ✗ {} — {}", name, error);
+            }
+        }
+    }
+
+    if !cover_missing.is_empty() {
+        eprintln!("{} 首封面下载失败（音频已下载）:", cover_missing.len());
+        for item in &cover_missing {
+            if let DownloadResult::Success { name, .. } = item {
+                eprintln!("  ! {}", name);
             }
         }
     }
@@ -283,6 +285,7 @@ async fn download_songs(
 }
 
 /// 下载单首歌曲的完整流程。
+#[allow(clippy::too_many_arguments)]
 async fn download_one(
     client: Arc<MusicClient>,
     song: &Song,
@@ -291,7 +294,8 @@ async fn download_one(
     output_dir: &Path,
     pb: &ProgressBar,
     token: Option<LoginToken>,
-) -> anyhow::Result<()> {
+    save_lrc: bool,
+) -> anyhow::Result<DownloadOutcome> {
     // 1. 获取播放 URL
     pb.set_message("获取下载链接...");
     let url_req = client
@@ -313,16 +317,24 @@ async fn download_one(
 
     // 2. 确定文件名
     let artist_s = artist_str(song);
-    let stem = format!(
-        "{}_{}",
-        sanitize_filename(&song.name),
-        sanitize_filename(&artist_s)
-    );
+    let title_safe = sanitize_filename(&song.name);
+    let artist_safe = sanitize_filename(&artist_s);
     let ext = detect_extension(&url_result.url);
-    let file_path = dedup_path(&output_dir.join(format!("{}.{}", stem, ext)));
+    let file_path = output_dir.join(format!("{} - {}.{}", title_safe, artist_safe, ext));
+    let display_name = format!("{} - {}.{}", song.name, artist_s, ext);
+
+    // 文件已存在则跳过
+    if file_path.exists() {
+        return Ok(DownloadOutcome {
+            display_name,
+            cover_missing: false,
+            skipped: true,
+        });
+    }
+
+    pb.set_message(truncate_song_message(&display_name));
 
     // 3. 下载音频
-    pb.set_message("下载音频...");
     download_audio(&url_result.url, &file_path, pb).await?;
 
     // 4. 获取歌词
@@ -336,46 +348,37 @@ async fn download_one(
         .await
         .ok();
 
-    if let Some(ref lyric) = lyric {
-        if !lyric.lyric.is_empty() {
-            let trans = lyric.trans_lyric.as_deref();
-            metadata::save_external_lrc(&file_path, &lyric.lyric, trans).ok();
+    if save_lrc {
+        if let Some(ref lyric) = lyric {
+            if !lyric.lyric.is_empty() {
+                metadata::save_external_lrc(&file_path, &lyric.lyric).ok();
+            }
         }
     }
 
     // 5. 下载封面（3 次重试）
     pb.set_message("下载封面...");
     let cover = download_cover_with_retries(&song.pic_url, 3).await;
-    if cover.is_none() {
-        pb.println("  ⚠ 封面下载失败（不影响音频下载）");
-    }
+    let cover_missing = cover.is_none();
 
     // 6. 嵌入元数据（spawn_blocking 避免阻塞 async runtime）
     pb.set_message("写入元数据...");
-    let (lrc, trans) = lyric.as_ref().map_or((String::new(), None), |l| {
-        (l.lyric.clone(), l.trans_lyric.clone())
-    });
+    let lrc = lyric.as_ref().map_or_else(String::new, |l| l.lyric.clone());
     let meta_path = file_path.clone();
     let meta_song = song.clone();
     let meta_cover = cover.clone();
     tokio::task::spawn_blocking(move || {
-        metadata::embed_metadata(
-            &meta_path,
-            &meta_song,
-            &lrc,
-            trans.as_deref(),
-            meta_cover.as_deref(),
-        )
+        metadata::embed_metadata(&meta_path, &meta_song, &lrc, meta_cover.as_deref())
     })
     .await
     .ok()
     .and_then(|r| r.ok());
 
-    pb.finish_with_message(format!(
-        "✓ {}",
-        file_path.file_name().unwrap_or_default().to_string_lossy()
-    ));
-    Ok(())
+    Ok(DownloadOutcome {
+        display_name,
+        cover_missing,
+        skipped: false,
+    })
 }
 
 /// 流式下载音频文件。
@@ -393,14 +396,28 @@ async fn download_audio(url: &str, path: &Path, pb: &ProgressBar) -> anyhow::Res
 
     let mut stream = response.bytes_stream();
     let mut downloaded: u64 = 0;
+    let mut last_progress_update = Instant::now();
+    let mut last_progress_bytes = 0;
 
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.context("下载数据流中断")?;
         file.write_all(&chunk).await.context("写入文件失败")?;
         downloaded += chunk.len() as u64;
-        pb.set_position(downloaded);
+
+        let elapsed = last_progress_update.elapsed();
+        let byte_delta = downloaded.saturating_sub(last_progress_bytes);
+        let is_complete = total > 0 && downloaded >= total;
+        if elapsed >= DOWNLOAD_PROGRESS_INTERVAL
+            || byte_delta >= DOWNLOAD_PROGRESS_BYTE_STEP
+            || is_complete
+        {
+            pb.set_position(downloaded);
+            last_progress_update = Instant::now();
+            last_progress_bytes = downloaded;
+        }
     }
 
+    pb.set_position(downloaded);
     file.flush().await.context("刷新文件缓冲区失败")?;
     Ok(())
 }
@@ -430,9 +447,26 @@ fn artist_str(song: &Song) -> String {
         .join(",")
 }
 
+struct DownloadOutcome {
+    display_name: String,
+    cover_missing: bool,
+    skipped: bool,
+}
+
 enum DownloadResult {
-    Success,
+    Success { name: String, cover_missing: bool },
     Failure { name: String, error: String },
+    Skipped { name: String },
+}
+
+impl DownloadResult {
+    fn progress_message(&self) -> String {
+        match self {
+            DownloadResult::Success { name, .. } => format!("✓ {name}"),
+            DownloadResult::Failure { name, .. } => format!("✗ {name}"),
+            DownloadResult::Skipped { name } => format!("⏭ {name}"),
+        }
+    }
 }
 
 #[cfg(test)]

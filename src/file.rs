@@ -3,48 +3,65 @@ use std::path::{Path, PathBuf};
 /// 已知的音频文件扩展名。
 const KNOWN_AUDIO_EXTS: &[&str] = &["mp3", "flac", "ogg", "wav", "aac", "wma", "m4a"];
 
-/// 替换文件名中的非法字符，返回安全的文件名片段。
-pub fn sanitize_filename(name: &str) -> String {
-    name.chars()
-        .map(|c| match c {
-            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' | '\0' => '_',
-            _ => c,
-        })
-        .collect()
-}
+/// Windows 保留文件名（不区分大小写）。
+const WINDOWS_RESERVED: &[&str] = &[
+    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+    "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+];
 
-/// 如果路径已存在，追加 (1), (2) 等后缀。
-pub fn dedup_path(path: &Path) -> PathBuf {
-    if !path.exists() {
-        return path.to_path_buf();
+/// 清理文件名：trim、压缩连续空白、替换非法字符为全角、处理 Windows 保留名、空值回退。
+pub fn sanitize_filename(name: &str) -> String {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return "Unknown".to_string();
     }
 
-    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
-    let ext = path.extension().map(|e| e.to_string_lossy().to_string());
+    let mut result = String::with_capacity(trimmed.len());
+    let mut prev_was_whitespace = false;
 
-    for i in 1u32.. {
-        let new_name = if let Some(ref ext) = ext {
-            format!("{}_{}.{}", stem, i, ext)
+    for c in trimmed.chars() {
+        if c.is_whitespace() {
+            if !prev_was_whitespace {
+                result.push(' ');
+                prev_was_whitespace = true;
+            }
         } else {
-            format!("{}_{}", stem, i)
-        };
-        let new_path = path.with_file_name(&new_name);
-        if !new_path.exists() {
-            return new_path;
+            prev_was_whitespace = false;
+            match c {
+                '/' => result.push('／'),
+                '\\' => result.push('＼'),
+                ':' => result.push('：'),
+                '*' => result.push('＊'),
+                '?' => result.push('？'),
+                '"' => result.push('＂'),
+                '<' => result.push('＜'),
+                '>' => result.push('＞'),
+                '|' => result.push('｜'),
+                '\0' => {}
+                _ => result.push(c),
+            }
         }
     }
 
-    unreachable!()
+    let result = result.trim().to_string();
+    if result.is_empty() {
+        return "Unknown".to_string();
+    }
+
+    let upper = result.to_uppercase();
+    if WINDOWS_RESERVED.iter().any(|r| *r == upper) {
+        format!("_{}", result)
+    } else {
+        result
+    }
 }
 
-/// 从 URL 路径中推断文件扩展名。
-/// 回退到 "mp3"。
+/// 从 URL 路径中推断文件扩展名。回退到 "mp3"。
 pub fn detect_extension(url: &str) -> &'static str {
     if let Some(path) = url.split('?').next() {
         if let Some(ext) = path.split('.').next_back() {
             let ext = ext.to_lowercase();
             if KNOWN_AUDIO_EXTS.contains(&ext.as_str()) {
-                // 返回字符串字面量映射
                 return match ext.as_str() {
                     "mp3" => "mp3",
                     "flac" => "flac",
@@ -80,22 +97,87 @@ mod tests {
 
     #[test]
     fn test_sanitize_slashes() {
-        assert_eq!(sanitize_filename("a/b/c"), "a_b_c");
+        assert_eq!(sanitize_filename("a/b/c"), "a／b／c");
     }
 
     #[test]
     fn test_sanitize_colon() {
-        assert_eq!(sanitize_filename("a:b"), "a_b");
+        assert_eq!(sanitize_filename("a:b"), "a：b");
     }
 
     #[test]
     fn test_sanitize_special_chars() {
-        assert_eq!(sanitize_filename("a*b?c\"d<e>f|g"), "a_b_c_d_e_f_g");
+        assert_eq!(sanitize_filename("a*b?c\"d<e>f|g"), "a＊b？c＂d＜e＞f｜g");
     }
 
     #[test]
     fn test_sanitize_normal_name() {
         assert_eq!(sanitize_filename("晴天_周杰伦"), "晴天_周杰伦");
+    }
+
+    #[test]
+    fn test_compress_whitespace() {
+        assert_eq!(sanitize_filename("a  b   c"), "a b c");
+    }
+
+    #[test]
+    fn test_compress_tabs_and_newlines() {
+        assert_eq!(sanitize_filename("a\t\tb\n\nc"), "a b c");
+    }
+
+    #[test]
+    fn test_trim() {
+        assert_eq!(sanitize_filename("  hello  "), "hello");
+    }
+
+    #[test]
+    fn test_empty_fallback() {
+        assert_eq!(sanitize_filename(""), "Unknown");
+    }
+
+    #[test]
+    fn test_whitespace_only() {
+        assert_eq!(sanitize_filename("   \t\n  "), "Unknown");
+    }
+
+    #[test]
+    fn test_all_illegal_chars_become_fullwidth() {
+        assert_eq!(sanitize_filename("*/:\\<>|"), "＊／：＼＜＞｜");
+    }
+
+    #[test]
+    fn test_null_only_is_unknown() {
+        assert_eq!(sanitize_filename("\0\0\0"), "Unknown");
+    }
+
+    #[test]
+    fn test_windows_reserved_con() {
+        assert_eq!(sanitize_filename("CON"), "_CON");
+    }
+
+    #[test]
+    fn test_windows_reserved_nul() {
+        assert_eq!(sanitize_filename("NUL"), "_NUL");
+    }
+
+    #[test]
+    fn test_windows_reserved_case_insensitive() {
+        assert_eq!(sanitize_filename("con"), "_con");
+    }
+
+    #[test]
+    fn test_windows_reserved_com1() {
+        assert_eq!(sanitize_filename("COM1"), "_COM1");
+    }
+
+    #[test]
+    fn test_windows_reserved_lpt1() {
+        assert_eq!(sanitize_filename("LPT1"), "_LPT1");
+    }
+
+    #[test]
+    fn test_non_reserved_passes_through() {
+        assert_eq!(sanitize_filename("CON1"), "CON1");
     }
 
     #[test]
