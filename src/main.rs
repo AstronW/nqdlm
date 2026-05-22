@@ -33,7 +33,7 @@ async fn run() -> anyhow::Result<()> {
     let args = CliArgs::parse();
 
     let client = MusicClient::new();
-    let mut credentials = auth::load_credentials();
+    let mut credentials = auth::load_credentials()?;
 
     match &args.command {
         Some(Command::Login { platform }) => {
@@ -72,6 +72,7 @@ async fn run() -> anyhow::Result<()> {
 
             let quality: SongQuality = args.quality.into();
             let output = PathBuf::from(&args.output);
+            let concurrency = download::validate_concurrency(args.concurrency)?;
 
             // 检查凭证
             let token = match auth::ensure_valid_token(&client, &mut credentials, platform).await {
@@ -88,7 +89,7 @@ async fn run() -> anyhow::Result<()> {
                 platform,
                 quality,
                 output_dir: output,
-                concurrency: args.concurrency,
+                concurrency,
                 skip_prompt: args.skip_prompt,
                 save_lrc: args.save_lrc,
             };

@@ -6,8 +6,13 @@ use netease_qq_music_api::{
     models::{LoginStatus, LoginToken, Platform},
 };
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::fs::{self, File, OpenOptions};
+use std::io::{ErrorKind, Write};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
+
+#[cfg(unix)]
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
 
@@ -17,32 +22,92 @@ pub struct Credentials {
     pub tencent: Option<LoginToken>,
 }
 
-pub fn credentials_path() -> PathBuf {
-    let mut path = dirs::config_dir().unwrap_or_else(|| PathBuf::from("."));
+pub fn credentials_path() -> anyhow::Result<PathBuf> {
+    let mut path = dirs::config_dir().context("无法确定系统配置目录")?;
     path.push("nqdlm");
     path.push("credentials.json");
-    path
+    Ok(path)
 }
 
-pub fn load_credentials() -> Credentials {
-    let path = credentials_path();
-    if path.exists() {
-        std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
-    } else {
-        Credentials::default()
+pub fn load_credentials() -> anyhow::Result<Credentials> {
+    let path = credentials_path()?;
+    match fs::read_to_string(&path) {
+        Ok(content) => Ok(serde_json::from_str(&content).unwrap_or_default()),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(Credentials::default()),
+        Err(e) => Err(e).context("凭证读取失败"),
     }
 }
 
 pub fn save_credentials(creds: &Credentials) -> anyhow::Result<()> {
-    let path = credentials_path();
+    let path = credentials_path()?;
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).context("无法创建凭证目录")?;
+        fs::create_dir_all(parent).context("无法创建凭证目录")?;
+        secure_credentials_dir(parent).context("无法设置凭证目录权限")?;
     }
     let json = serde_json::to_string_pretty(creds).context("凭证序列化失败")?;
-    std::fs::write(&path, json).context("凭证写入失败")?;
+    write_credentials_atomic(&path, json.as_bytes()).context("凭证写入失败")?;
+    Ok(())
+}
+
+fn write_credentials_atomic(path: &Path, content: &[u8]) -> anyhow::Result<()> {
+    let temp_path = credentials_temp_path(path)?;
+    let write_result = (|| -> anyhow::Result<()> {
+        let mut file = create_credentials_file(&temp_path).context("创建临时凭证文件失败")?;
+        file.write_all(content).context("写入临时凭证文件失败")?;
+        file.sync_all().context("同步临时凭证文件失败")?;
+        fs::rename(&temp_path, path).context("替换凭证文件失败")?;
+        secure_credentials_file(path).context("无法设置凭证文件权限")?;
+        Ok(())
+    })();
+
+    if write_result.is_err() {
+        let _ = fs::remove_file(&temp_path);
+    }
+
+    write_result
+}
+
+fn credentials_temp_path(path: &Path) -> anyhow::Result<PathBuf> {
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .context("无效的凭证文件名")?;
+    let suffix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    Ok(path.with_file_name(format!(
+        ".{file_name}.tmp.{}.{}",
+        std::process::id(),
+        suffix
+    )))
+}
+
+fn create_credentials_file(path: &Path) -> anyhow::Result<File> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    options.open(path).map_err(Into::into)
+}
+
+#[cfg(unix)]
+fn secure_credentials_dir(path: &Path) -> std::io::Result<()> {
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+}
+
+#[cfg(not(unix))]
+fn secure_credentials_dir(_path: &Path) -> std::io::Result<()> {
+    Ok(())
+}
+
+#[cfg(unix)]
+fn secure_credentials_file(path: &Path) -> std::io::Result<()> {
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+}
+
+#[cfg(not(unix))]
+fn secure_credentials_file(_path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
@@ -169,5 +234,56 @@ pub fn platform_display(platform: Platform) -> &'static str {
     match platform {
         Platform::Netease => "网易云音乐",
         Platform::Tencent => "QQ 音乐",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_credentials_dir() -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "nqdlm-credentials-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ))
+    }
+
+    #[test]
+    fn atomic_write_replaces_existing_credentials() {
+        let dir = temp_credentials_dir();
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("credentials.json");
+        fs::write(&path, b"old").unwrap();
+
+        write_credentials_atomic(&path, b"new").unwrap();
+
+        assert_eq!(fs::read(&path).unwrap(), b"new");
+
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn credentials_files_use_private_unix_permissions() {
+        let dir = temp_credentials_dir();
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("credentials.json");
+
+        secure_credentials_dir(&dir).unwrap();
+        write_credentials_atomic(&path, b"{}").unwrap();
+
+        let dir_mode = fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+        let file_mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+
+        assert_eq!(dir_mode, 0o700);
+        assert_eq!(file_mode, 0o600);
+
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(dir).unwrap();
     }
 }

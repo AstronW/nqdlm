@@ -1,16 +1,16 @@
 use anyhow::Context;
 use dialoguer::Confirm;
-use futures_util::StreamExt;
+use futures_util::{StreamExt, stream};
 use indicatif::ProgressBar;
 use netease_qq_music_api::{
     MusicClient,
     models::{LoginToken, Platform, Song, SongQuality},
 };
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
-use tokio::sync::Semaphore;
 
 use crate::auth;
 use crate::file::{create_output_dir, detect_extension, sanitize_filename};
@@ -28,6 +28,8 @@ static HTTP: LazyLock<reqwest::Client> = LazyLock::new(|| {
 const SONG_TIMEOUT: Duration = Duration::from_secs(600);
 const DOWNLOAD_PROGRESS_INTERVAL: Duration = Duration::from_millis(120);
 const DOWNLOAD_PROGRESS_BYTE_STEP: u64 = 512 * 1024;
+const MAX_CONCURRENT_DOWNLOADS: usize = 32;
+const AUDIO_DOWNLOAD_RETRIES: u32 = 3;
 
 /// 下载配置：将所有跨函数穿透的参数收敛到一个 struct。
 pub struct DownloadConfig {
@@ -37,6 +39,16 @@ pub struct DownloadConfig {
     pub concurrency: usize,
     pub skip_prompt: bool,
     pub save_lrc: bool,
+}
+
+pub fn validate_concurrency(concurrency: usize) -> anyhow::Result<usize> {
+    if concurrency == 0 {
+        anyhow::bail!("并行下载数必须大于 0");
+    }
+    if concurrency > MAX_CONCURRENT_DOWNLOADS {
+        anyhow::bail!("并行下载数不能超过 {}", MAX_CONCURRENT_DOWNLOADS);
+    }
+    Ok(concurrency)
 }
 
 /// 单曲下载（通过 ID）。
@@ -145,83 +157,70 @@ async fn download_songs(
     output_dir: &Path,
     token: Option<LoginToken>,
 ) -> anyhow::Result<()> {
+    let concurrency = validate_concurrency(config.concurrency)?;
     let total = songs.len();
     let progress = Arc::new(DownloadProgress::new(total as u64));
-    let semaphore = Arc::new(Semaphore::new(config.concurrency));
+    let platform = config.platform;
+    let quality = config.quality.clone();
+    let save_lrc = config.save_lrc;
+    let output_dir = output_dir.to_path_buf();
+    let mut downloads = stream::iter(songs.iter().cloned())
+        .map(|song| {
+            let client = Arc::clone(&client);
+            let quality = quality.clone();
+            let token = token.clone();
+            let output_dir = output_dir.clone();
+            let progress = Arc::clone(&progress);
 
-    let mut handles = tokio::task::JoinSet::new();
-
-    for song in songs {
-        let client = Arc::clone(&client);
-        let song = song.clone();
-        let platform = config.platform;
-        let quality = config.quality.clone();
-        let save_lrc = config.save_lrc;
-        let token = token.clone();
-        let output_dir = output_dir.to_path_buf();
-        let sem = Arc::clone(&semaphore);
-        let progress = Arc::clone(&progress);
-
-        handles.spawn(async move {
-            let _permit = sem.acquire_owned().await.expect("信号量异常");
-            let pb = progress.add_song(&format!("{} - {}", song.name, artist_str(&song)));
-            let result = tokio::time::timeout(
-                SONG_TIMEOUT,
-                download_one(
-                    client,
-                    &song,
-                    platform,
-                    quality,
-                    &output_dir,
-                    &pb,
-                    token,
-                    save_lrc,
-                ),
-            )
-            .await;
-            let download_result = match result {
-                Ok(Ok(outcome)) => {
-                    if outcome.skipped {
-                        DownloadResult::Skipped {
-                            name: outcome.display_name,
-                        }
-                    } else {
-                        DownloadResult::Success {
-                            name: outcome.display_name,
-                            cover_missing: outcome.cover_missing,
+            async move {
+                let pb = progress.add_song(&format!("{} - {}", song.name, artist_str(&song)));
+                let result = tokio::time::timeout(
+                    SONG_TIMEOUT,
+                    download_one(
+                        client,
+                        &song,
+                        platform,
+                        quality,
+                        &output_dir,
+                        &pb,
+                        token,
+                        save_lrc,
+                    ),
+                )
+                .await;
+                let download_result = match result {
+                    Ok(Ok(outcome)) => {
+                        if outcome.skipped {
+                            DownloadResult::Skipped {
+                                name: outcome.display_name,
+                            }
+                        } else {
+                            DownloadResult::Success {
+                                name: outcome.display_name,
+                                cover_missing: outcome.cover_missing,
+                            }
                         }
                     }
-                }
-                Ok(Err(e)) => DownloadResult::Failure {
-                    name: song.name.clone(),
-                    error: format!("{:#}", e),
-                },
-                Err(_) => DownloadResult::Failure {
-                    name: song.name.clone(),
-                    error: "下载超时".to_string(),
-                },
-            };
-            (pb, download_result)
-        });
-    }
+                    Ok(Err(e)) => DownloadResult::Failure {
+                        name: song.name.clone(),
+                        error: format!("{:#}", e),
+                    },
+                    Err(_) => DownloadResult::Failure {
+                        name: song.name.clone(),
+                        error: "下载超时".to_string(),
+                    },
+                };
+                (pb, download_result)
+            }
+        })
+        .buffer_unordered(concurrency);
 
     // 收集结果，按完成顺序处理以保证进度条及时更新
     let mut results: Vec<DownloadResult> = Vec::with_capacity(total);
-    while let Some(result) = handles.join_next().await {
-        match result {
-            Ok((pb, r)) => {
-                progress.inc_completed();
-                progress.finish_song(&pb, r.progress_message());
-                results.push(r);
-            }
-            Err(e) => {
-                progress.inc_completed();
-                results.push(DownloadResult::Failure {
-                    name: String::from("(task)"),
-                    error: format!("任务异常: {:#}", e),
-                });
-            }
-        }
+    while let Some((pb, r)) = downloads.next().await {
+        progress.inc_completed();
+        progress.finish_song(&pb, r.progress_message());
+        results.push(r);
     }
 
     progress.finish_all();
@@ -335,7 +334,16 @@ async fn download_one(
     pb.set_message(truncate_song_message(&display_name));
 
     // 3. 下载音频
-    download_audio(&url_result.url, &file_path, pb).await?;
+    if matches!(
+        download_audio(&url_result.url, &file_path, pb).await?,
+        AudioDownloadResult::SkippedExisting
+    ) {
+        return Ok(DownloadOutcome {
+            display_name,
+            cover_missing: false,
+            skipped: true,
+        });
+    }
 
     // 4. 获取歌词
     pb.set_message("获取歌词...");
@@ -382,17 +390,22 @@ async fn download_one(
 }
 
 /// 流式下载音频文件。
-async fn download_audio(url: &str, path: &Path, pb: &ProgressBar) -> anyhow::Result<()> {
-    let response = HTTP.get(url).send().await.context("请求下载链接失败")?;
+async fn download_audio(
+    url: &str,
+    path: &Path,
+    pb: &ProgressBar,
+) -> anyhow::Result<AudioDownloadResult> {
+    let response = request_audio_with_retries(url).await?;
 
     let total = response.content_length().unwrap_or(0);
     if total > 0 {
         pb.set_length(total);
     }
 
-    let mut file = tokio::fs::File::create(path)
-        .await
-        .context("创建文件失败")?;
+    let mut file = create_audio_file(path).await?;
+    let Some(file) = file.as_mut() else {
+        return Ok(AudioDownloadResult::SkippedExisting);
+    };
 
     let mut stream = response.bytes_stream();
     let mut downloaded: u64 = 0;
@@ -419,7 +432,44 @@ async fn download_audio(url: &str, path: &Path, pb: &ProgressBar) -> anyhow::Res
 
     pb.set_position(downloaded);
     file.flush().await.context("刷新文件缓冲区失败")?;
-    Ok(())
+    Ok(AudioDownloadResult::Downloaded)
+}
+
+async fn request_audio_with_retries(url: &str) -> anyhow::Result<reqwest::Response> {
+    for attempt in 1..=AUDIO_DOWNLOAD_RETRIES {
+        match request_audio(url).await {
+            Ok(response) => return Ok(response),
+            Err(_) if attempt < AUDIO_DOWNLOAD_RETRIES => {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            Err(e) => {
+                return Err(e).context(format!(
+                    "下载请求失败（已重试 {} 次）",
+                    AUDIO_DOWNLOAD_RETRIES - 1
+                ));
+            }
+        }
+    }
+
+    unreachable!("audio download retry loop always returns")
+}
+
+async fn request_audio(url: &str) -> anyhow::Result<reqwest::Response> {
+    let response = HTTP.get(url).send().await.context("请求下载链接失败")?;
+    response.error_for_status().context("下载链接返回错误状态")
+}
+
+async fn create_audio_file(path: &Path) -> anyhow::Result<Option<tokio::fs::File>> {
+    match tokio::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .await
+    {
+        Ok(file) => Ok(Some(file)),
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => Ok(None),
+        Err(e) => Err(e).context("创建文件失败"),
+    }
 }
 
 /// 下载封面图，失败时重试指定次数。
@@ -453,6 +503,11 @@ struct DownloadOutcome {
     skipped: bool,
 }
 
+enum AudioDownloadResult {
+    Downloaded,
+    SkippedExisting,
+}
+
 enum DownloadResult {
     Success { name: String, cover_missing: bool },
     Failure { name: String, error: String },
@@ -472,37 +527,43 @@ impl DownloadResult {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
+
+    #[test]
+    fn rejects_zero_concurrency() {
+        assert!(validate_concurrency(0).is_err());
+    }
+
+    #[test]
+    fn rejects_excessive_concurrency() {
+        assert!(validate_concurrency(MAX_CONCURRENT_DOWNLOADS + 1).is_err());
+    }
+
+    #[test]
+    fn accepts_max_concurrency() {
+        assert_eq!(
+            validate_concurrency(MAX_CONCURRENT_DOWNLOADS).unwrap(),
+            MAX_CONCURRENT_DOWNLOADS
+        );
+    }
 
     #[tokio::test]
-    async fn joinset_results_in_completion_order() {
-        // 验证 JoinSet 按完成顺序返回结果（非插入顺序），
-        // 这是进度条实时更新的基础。
-        let mut handles = tokio::task::JoinSet::new();
-        let completed: Arc<Mutex<Vec<u32>>> = Arc::new(Mutex::new(Vec::new()));
+    async fn create_audio_file_skips_existing_without_truncating() {
+        let path = std::env::temp_dir().join(format!(
+            "nqdlm-existing-{}-{}.mp3",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
 
-        // 以相反延迟 spawn 3 个任务：task 0 最慢，task 2 最快
-        for i in 0..3u32 {
-            let completed = Arc::clone(&completed);
-            // i=0 延迟 50ms, i=1 延迟 20ms, i=2 延迟 5ms
-            let delay_ms = match i {
-                0 => 50,
-                1 => 20,
-                _ => 5,
-            };
-            handles.spawn(async move {
-                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
-                completed.lock().unwrap().push(i);
-                i
-            });
-        }
+        tokio::fs::write(&path, b"existing").await.unwrap();
 
-        let mut results = Vec::new();
-        while let Some(result) = handles.join_next().await {
-            results.push(result.unwrap());
-        }
+        let created = create_audio_file(&path).await.unwrap();
 
-        // 最快完成的 task 2 应该最先出现在结果中
-        assert_eq!(results, vec![2, 1, 0], "结果应该按完成顺序排列");
+        assert!(created.is_none());
+        assert_eq!(tokio::fs::read(&path).await.unwrap(), b"existing");
+
+        tokio::fs::remove_file(path).await.unwrap();
     }
 }
