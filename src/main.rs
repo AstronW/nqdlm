@@ -3,6 +3,7 @@ mod cli;
 mod download;
 mod file;
 mod metadata;
+mod progress;
 mod qr;
 mod url;
 
@@ -18,7 +19,7 @@ use netease_qq_music_api::{
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use url::{parse_url, ResourceType};
+use url::{ResourceType, parse_url};
 
 #[tokio::main]
 async fn main() {
@@ -47,6 +48,11 @@ async fn run() -> anyhow::Result<()> {
         Some(Command::Completions { shell }) => {
             let mut cmd = CliArgs::command();
             generate(*shell, &mut cmd, "nqdlm", &mut std::io::stdout());
+            // clap_complete 的 fish 生成器不支持位置参数，导致 fish 回退到文件补全。
+            // 追加此行使 fish 在顶层的 INPUT 位置参数处不显示文件列表。
+            if matches!(shell, clap_complete::Shell::Fish) {
+                println!("complete -c nqdlm -n \"__fish_nqdlm_needs_command\" -f");
+            }
         }
         None => {
             let input = args.input.as_deref().context("请提供 URL 或 ID")?;
@@ -84,6 +90,7 @@ async fn run() -> anyhow::Result<()> {
                 output_dir: output,
                 concurrency: args.concurrency,
                 skip_prompt: args.skip_prompt,
+                save_lrc: args.save_lrc,
             };
 
             match resource_type {
@@ -129,4 +136,3 @@ fn into_api_platform(p: url::Platform) -> Platform {
         url::Platform::Tencent => Platform::Tencent,
     }
 }
-

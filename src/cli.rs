@@ -1,4 +1,4 @@
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{Parser, Subcommand, ValueEnum, ValueHint};
 use netease_qq_music_api::models::SongQuality;
 
 use crate::url::ResourceType;
@@ -10,7 +10,7 @@ pub struct CliArgs {
     pub command: Option<Command>,
 
     /// 音乐 URL 或 ID
-    #[arg(value_name = "INPUT")]
+    #[arg(value_name = "INPUT", value_hint = ValueHint::Other)]
     pub input: Option<String>,
 
     /// 平台
@@ -36,6 +36,10 @@ pub struct CliArgs {
     /// 跳过下载确认
     #[arg(short = 'y')]
     pub skip_prompt: bool,
+
+    /// 保存外部 .lrc 歌词文件
+    #[arg(long)]
+    pub save_lrc: bool,
 }
 
 #[derive(Subcommand)]
