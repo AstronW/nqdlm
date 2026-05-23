@@ -17,19 +17,118 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Default, Serialize, Deserialize)]
-pub struct Credentials {
-    pub netease: Option<LoginToken>,
-    pub tencent: Option<LoginToken>,
+struct Credentials {
+    netease: Option<LoginToken>,
+    tencent: Option<LoginToken>,
 }
 
-pub fn credentials_path() -> anyhow::Result<PathBuf> {
+pub struct CredentialFlow {
+    credentials: Credentials,
+}
+
+impl CredentialFlow {
+    pub fn load() -> anyhow::Result<Self> {
+        Ok(Self {
+            credentials: load_credentials()?,
+        })
+    }
+
+    pub async fn login(&mut self, client: &MusicClient, platform: Platform) -> anyhow::Result<()> {
+        let token = login_flow(client, platform).await?;
+        self.set(platform, &token);
+        self.save().context("保存登录凭证失败")
+    }
+
+    pub async fn download_token(
+        &mut self,
+        client: &MusicClient,
+        platform: Platform,
+    ) -> Option<LoginToken> {
+        match self.ensure_valid_token(client, platform).await {
+            Ok(t) => Some(t),
+            Err(e) => {
+                eprintln!("警告: {}，将尝试无登录下载", e);
+                None
+            }
+        }
+    }
+
+    async fn ensure_valid_token(
+        &mut self,
+        client: &MusicClient,
+        platform: Platform,
+    ) -> anyhow::Result<LoginToken> {
+        let platform_name = platform_display(platform);
+        let existing = self.get(platform).cloned();
+
+        let existing = match existing {
+            Some(t) if !token_is_expired(&t) => return Ok(t),
+            Some(t) => {
+                // 过期，尝试刷新
+                println!("{} 凭证已过期，尝试刷新...", platform_name);
+                match client.login().refresh().token(token_ref(&t)).send().await {
+                    Ok(new_token) => {
+                        self.set(platform, &new_token);
+                        self.save().context("保存刷新凭证失败")?;
+                        println!("{} 凭证已自动刷新", platform_name);
+                        return Ok(new_token);
+                    }
+                    Err(e) => {
+                        eprintln!("{} 凭证刷新失败: {:#}", platform_name, e);
+                        Some(t) // 刷新失败，保持旧 token 用于提示
+                    }
+                }
+            }
+            None => None,
+        };
+
+        let prompt = match existing {
+            Some(_) => format!("{} 登录凭证已过期且无法刷新，是否重新登录？", platform_name),
+            None => format!("{} 未登录，是否现在登录？", platform_name),
+        };
+
+        if !Confirm::new()
+            .with_prompt(&prompt)
+            .default(true)
+            .interact()
+            .unwrap_or(false)
+        {
+            anyhow::bail!("用户取消登录");
+        }
+
+        let token = login_flow(client, platform).await?;
+        self.set(platform, &token);
+        self.save().context("保存登录凭证失败")?;
+        Ok(token)
+    }
+
+    fn get(&self, platform: Platform) -> Option<&LoginToken> {
+        match platform {
+            Platform::Netease => self.credentials.netease.as_ref(),
+            Platform::Tencent => self.credentials.tencent.as_ref(),
+        }
+    }
+
+    fn set(&mut self, platform: Platform, token: &LoginToken) {
+        match platform {
+            Platform::Netease => self.credentials.netease = Some(token.clone()),
+            Platform::Tencent => self.credentials.tencent = Some(token.clone()),
+        }
+    }
+
+    fn save(&self) -> anyhow::Result<()> {
+        save_credentials(&self.credentials)
+    }
+}
+
+fn credentials_path() -> anyhow::Result<PathBuf> {
     let mut path = dirs::config_dir().context("无法确定系统配置目录")?;
     path.push("nqdlm");
     path.push("credentials.json");
     Ok(path)
 }
 
-pub fn load_credentials() -> anyhow::Result<Credentials> {
+fn load_credentials() -> anyhow::Result<Credentials> {
     let path = credentials_path()?;
     match fs::read_to_string(&path) {
         Ok(content) => Ok(serde_json::from_str(&content).unwrap_or_default()),
@@ -38,7 +137,7 @@ pub fn load_credentials() -> anyhow::Result<Credentials> {
     }
 }
 
-pub fn save_credentials(creds: &Credentials) -> anyhow::Result<()> {
+fn save_credentials(creds: &Credentials) -> anyhow::Result<()> {
     let path = credentials_path()?;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).context("无法创建凭证目录")?;
@@ -132,7 +231,7 @@ pub fn token_ref(token: &LoginToken) -> LoginTokenRef<'_> {
 }
 
 /// 执行完整的登录流程：创建会话 → 渲染 QR → 轮询状态 → 返回 token。
-pub async fn login_flow(client: &MusicClient, platform: Platform) -> anyhow::Result<LoginToken> {
+async fn login_flow(client: &MusicClient, platform: Platform) -> anyhow::Result<LoginToken> {
     let platform_name = platform_display(platform);
 
     let session = client
@@ -168,68 +267,6 @@ pub async fn login_flow(client: &MusicClient, platform: Platform) -> anyhow::Res
     }
 }
 
-/// 确保指定平台有有效 token。
-/// 有效 → 返回；过期 → 刷新；无效/缺失 → 询问登录。
-pub async fn ensure_valid_token(
-    client: &MusicClient,
-    creds: &mut Credentials,
-    platform: Platform,
-) -> anyhow::Result<LoginToken> {
-    let platform_name = platform_display(platform);
-
-    let existing: Option<LoginToken> = match platform {
-        Platform::Netease => creds.netease.clone(),
-        Platform::Tencent => creds.tencent.clone(),
-    };
-
-    let existing = match existing {
-        Some(t) if !token_is_expired(&t) => return Ok(t),
-        Some(t) => {
-            // 过期，尝试刷新
-            println!("{} 凭证已过期，尝试刷新...", platform_name);
-            match client.login().refresh().token(token_ref(&t)).send().await {
-                Ok(new_token) => {
-                    set_cred(creds, platform, &new_token);
-                    save_credentials(creds).context("保存刷新凭证失败")?;
-                    println!("{} 凭证已自动刷新", platform_name);
-                    return Ok(new_token);
-                }
-                Err(e) => {
-                    eprintln!("{} 凭证刷新失败: {:#}", platform_name, e);
-                    Some(t) // 刷新失败，保持旧 token 用于提示
-                }
-            }
-        }
-        None => None,
-    };
-
-    let prompt = match existing {
-        Some(_) => format!("{} 登录凭证已过期且无法刷新，是否重新登录？", platform_name),
-        None => format!("{} 未登录，是否现在登录？", platform_name),
-    };
-
-    if !Confirm::new()
-        .with_prompt(&prompt)
-        .default(true)
-        .interact()
-        .unwrap_or(false)
-    {
-        anyhow::bail!("用户取消登录");
-    }
-
-    let token = login_flow(client, platform).await?;
-    set_cred(creds, platform, &token);
-    save_credentials(creds).context("保存登录凭证失败")?;
-    Ok(token)
-}
-
-fn set_cred(creds: &mut Credentials, platform: Platform, token: &LoginToken) {
-    match platform {
-        Platform::Netease => creds.netease = Some(token.clone()),
-        Platform::Tencent => creds.tencent = Some(token.clone()),
-    }
-}
-
 pub fn platform_display(platform: Platform) -> &'static str {
     match platform {
         Platform::Netease => "网易云音乐",
@@ -250,6 +287,22 @@ mod tests {
                 .unwrap()
                 .as_nanos()
         ))
+    }
+
+    #[test]
+    fn credential_flow_starts_without_platform_tokens() {
+        let flow = CredentialFlow {
+            credentials: Credentials::default(),
+        };
+
+        assert!(flow.get(Platform::Netease).is_none());
+        assert!(flow.get(Platform::Tencent).is_none());
+    }
+
+    #[test]
+    fn platform_display_uses_domain_names() {
+        assert_eq!(platform_display(Platform::Netease), "网易云音乐");
+        assert_eq!(platform_display(Platform::Tencent), "QQ 音乐");
     }
 
     #[test]

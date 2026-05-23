@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
 
 use crate::auth;
-use crate::file::{create_output_dir, detect_extension, sanitize_filename};
+use crate::file::{AudioFileTarget, create_output_dir, plan_audio_file_target, sanitize_filename};
 use crate::metadata;
 use crate::progress::{DownloadProgress, truncate_song_message};
 
@@ -173,7 +173,8 @@ async fn download_songs(
             let progress = Arc::clone(&progress);
 
             async move {
-                let pb = progress.add_song(&format!("{} - {}", song.name, artist_str(&song)));
+                let identity = SongDownloadIdentity::from_song(&song);
+                let pb = progress.add_song(&identity.progress_name());
                 let result = tokio::time::timeout(
                     SONG_TIMEOUT,
                     download_one(
@@ -189,26 +190,11 @@ async fn download_songs(
                 )
                 .await;
                 let download_result = match result {
-                    Ok(Ok(outcome)) => {
-                        if outcome.skipped {
-                            DownloadResult::Skipped {
-                                name: outcome.display_name,
-                            }
-                        } else {
-                            DownloadResult::Success {
-                                name: outcome.display_name,
-                                cover_missing: outcome.cover_missing,
-                            }
-                        }
+                    Ok(Ok(outcome)) => DownloadResult::from(outcome),
+                    Ok(Err(e)) => {
+                        DownloadResult::failure(identity, DownloadFailure::Error(format!("{e:#}")))
                     }
-                    Ok(Err(e)) => DownloadResult::Failure {
-                        name: song.name.clone(),
-                        error: format!("{:#}", e),
-                    },
-                    Err(_) => DownloadResult::Failure {
-                        name: song.name.clone(),
-                        error: "下载超时".to_string(),
-                    },
+                    Err(_) => DownloadResult::failure(identity, DownloadFailure::Timeout),
                 };
                 (pb, download_result)
             }
@@ -225,60 +211,7 @@ async fn download_songs(
 
     progress.finish_all();
 
-    // 汇总
-    let success: Vec<_> = results
-        .iter()
-        .filter(|r| matches!(r, DownloadResult::Success { .. }))
-        .collect();
-    let failed: Vec<_> = results
-        .iter()
-        .filter(|r| matches!(r, DownloadResult::Failure { .. }))
-        .collect();
-    let skipped: Vec<_> = results
-        .iter()
-        .filter(|r| matches!(r, DownloadResult::Skipped { .. }))
-        .collect();
-    let cover_missing: Vec<_> = results
-        .iter()
-        .filter(|r| {
-            matches!(
-                r,
-                DownloadResult::Success {
-                    cover_missing: true,
-                    ..
-                }
-            )
-        })
-        .collect();
-
-    eprintln!("下载完成: {}/{} 成功", success.len(), total);
-
-    if !skipped.is_empty() {
-        eprintln!("{} 首跳过（文件已存在）:", skipped.len());
-        for s in &skipped {
-            if let DownloadResult::Skipped { name } = s {
-                eprintln!("  ⏭ {}", name);
-            }
-        }
-    }
-
-    if !failed.is_empty() {
-        eprintln!("{} 首失败:", failed.len());
-        for f in &failed {
-            if let DownloadResult::Failure { name, error, .. } = f {
-                eprintln!("  ✗ {} — {}", name, error);
-            }
-        }
-    }
-
-    if !cover_missing.is_empty() {
-        eprintln!("{} 首封面下载失败（音频已下载）:", cover_missing.len());
-        for item in &cover_missing {
-            if let DownloadResult::Success { name, .. } = item {
-                eprintln!("  ! {}", name);
-            }
-        }
-    }
+    DownloadSummary::new(&results, total).print();
 
     Ok(())
 }
@@ -316,31 +249,25 @@ async fn download_one(
 
     // 2. 确定文件名
     let artist_s = artist_str(song);
-    let title_safe = sanitize_filename(&song.name);
-    let artist_safe = sanitize_filename(&artist_s);
-    let ext = detect_extension(&url_result.url);
-    let file_path = output_dir.join(format!("{} - {}.{}", title_safe, artist_safe, ext));
-    let display_name = format!("{} - {}.{}", song.name, artist_s, ext);
+    let target = plan_audio_file_target(output_dir, &song.name, &artist_s, &url_result.url);
 
     // 文件已存在则跳过
-    if file_path.exists() {
+    if target.path.exists() {
         return Ok(DownloadOutcome {
-            display_name,
-            cover_missing: false,
+            target,
             skipped: true,
         });
     }
 
-    pb.set_message(truncate_song_message(&display_name));
+    pb.set_message(truncate_song_message(&target.display_name));
 
     // 3. 下载音频
     if matches!(
-        download_audio(&url_result.url, &file_path, pb).await?,
+        download_audio(&url_result.url, &target.path, pb).await?,
         AudioDownloadResult::SkippedExisting
     ) {
         return Ok(DownloadOutcome {
-            display_name,
-            cover_missing: false,
+            target,
             skipped: true,
         });
     }
@@ -356,35 +283,23 @@ async fn download_one(
         .await
         .ok();
 
-    if save_lrc {
-        if let Some(ref lyric) = lyric {
-            if !lyric.lyric.is_empty() {
-                metadata::save_external_lrc(&file_path, &lyric.lyric).ok();
-            }
-        }
-    }
-
     // 5. 下载封面（3 次重试）
     pb.set_message("下载封面...");
     let cover = download_cover_with_retries(&song.pic_url, 3).await;
-    let cover_missing = cover.is_none();
 
-    // 6. 嵌入元数据（spawn_blocking 避免阻塞 async runtime）
+    // 6. 写入元数据，失败不影响音频下载结果。
     pb.set_message("写入元数据...");
-    let lrc = lyric.as_ref().map_or_else(String::new, |l| l.lyric.clone());
-    let meta_path = file_path.clone();
-    let meta_song = song.clone();
-    let meta_cover = cover.clone();
-    tokio::task::spawn_blocking(move || {
-        metadata::embed_metadata(&meta_path, &meta_song, &lrc, meta_cover.as_deref())
+    metadata::write_song_metadata(metadata::MetadataWriteRequest {
+        path: &target.path,
+        song,
+        lrc: lyric.as_ref().map(|lyric| lyric.lyric.as_str()),
+        cover_bytes: cover.as_deref(),
+        save_external_lrc: save_lrc,
     })
-    .await
-    .ok()
-    .and_then(|r| r.ok());
+    .await;
 
     Ok(DownloadOutcome {
-        display_name,
-        cover_missing,
+        target,
         skipped: false,
     })
 }
@@ -497,9 +412,28 @@ fn artist_str(song: &Song) -> String {
         .join(",")
 }
 
+struct SongDownloadIdentity {
+    id: String,
+    title: String,
+    artist: String,
+}
+
+impl SongDownloadIdentity {
+    fn from_song(song: &Song) -> Self {
+        Self {
+            id: song.id.clone(),
+            title: song.name.clone(),
+            artist: artist_str(song),
+        }
+    }
+
+    fn progress_name(&self) -> String {
+        format!("{} - {}", self.title, self.artist)
+    }
+}
+
 struct DownloadOutcome {
-    display_name: String,
-    cover_missing: bool,
+    target: AudioFileTarget,
     skipped: bool,
 }
 
@@ -509,17 +443,113 @@ enum AudioDownloadResult {
 }
 
 enum DownloadResult {
-    Success { name: String, cover_missing: bool },
-    Failure { name: String, error: String },
-    Skipped { name: String },
+    Success {
+        target: AudioFileTarget,
+    },
+    Failure {
+        identity: SongDownloadIdentity,
+        reason: DownloadFailure,
+    },
+    Skipped {
+        target: AudioFileTarget,
+    },
 }
 
 impl DownloadResult {
+    fn failure(identity: SongDownloadIdentity, reason: DownloadFailure) -> Self {
+        Self::Failure { identity, reason }
+    }
+
+    fn is_success(&self) -> bool {
+        matches!(self, Self::Success { .. })
+    }
+
+    fn is_failure(&self) -> bool {
+        matches!(self, Self::Failure { .. })
+    }
+
     fn progress_message(&self) -> String {
         match self {
-            DownloadResult::Success { name, .. } => format!("✓ {name}"),
-            DownloadResult::Failure { name, .. } => format!("✗ {name}"),
-            DownloadResult::Skipped { name } => format!("⏭ {name}"),
+            Self::Success { target, .. } => format!("✓ {}", target.display_name),
+            Self::Failure { identity, .. } => format!("✗ {}", identity.title),
+            Self::Skipped { target } => format!("⏭ {}", target.display_name),
+        }
+    }
+
+    fn failure_summary_line(&self) -> Option<String> {
+        match self {
+            Self::Failure { identity, reason } => Some(format!(
+                "✗ {} - {} - {} — {}",
+                identity.id,
+                identity.title,
+                identity.artist,
+                reason.message()
+            )),
+            _ => None,
+        }
+    }
+}
+
+impl From<DownloadOutcome> for DownloadResult {
+    fn from(outcome: DownloadOutcome) -> Self {
+        if outcome.skipped {
+            Self::Skipped {
+                target: outcome.target,
+            }
+        } else {
+            Self::Success {
+                target: outcome.target,
+            }
+        }
+    }
+}
+
+enum DownloadFailure {
+    Error(String),
+    Timeout,
+}
+
+impl DownloadFailure {
+    fn message(&self) -> &str {
+        match self {
+            Self::Error(message) => message,
+            Self::Timeout => "下载超时",
+        }
+    }
+}
+
+struct DownloadSummary<'a> {
+    results: &'a [DownloadResult],
+    total: usize,
+}
+
+impl<'a> DownloadSummary<'a> {
+    fn new(results: &'a [DownloadResult], total: usize) -> Self {
+        Self { results, total }
+    }
+
+    fn success_count(&self) -> usize {
+        self.results.iter().filter(|r| r.is_success()).count()
+    }
+
+    fn failed_count(&self) -> usize {
+        self.results.iter().filter(|r| r.is_failure()).count()
+    }
+
+    fn print(&self) {
+        eprintln!("下载完成: {}/{} 成功", self.success_count(), self.total);
+
+        if self.failed_count() == 0 {
+            return;
+        }
+
+        eprintln!("{} 首失败:", self.failed_count());
+        for line in self
+            .results
+            .iter()
+            .filter_map(DownloadResult::failure_summary_line)
+        {
+            eprintln!("{line}");
         }
     }
 }
@@ -565,5 +595,68 @@ mod tests {
         assert_eq!(tokio::fs::read(&path).await.unwrap(), b"existing");
 
         tokio::fs::remove_file(path).await.unwrap();
+    }
+
+    #[test]
+    fn download_outcome_turns_existing_file_into_skipped_result() {
+        let target = AudioFileTarget {
+            path: PathBuf::from("song.mp3"),
+            display_name: "song - artist.mp3".to_string(),
+        };
+
+        let result = DownloadResult::from(DownloadOutcome {
+            target,
+            skipped: true,
+        });
+
+        assert!(matches!(result, DownloadResult::Skipped { .. }));
+        assert_eq!(result.progress_message(), "⏭ song - artist.mp3");
+    }
+
+    #[test]
+    fn download_failure_keeps_song_identity_and_reason() {
+        let result = DownloadResult::failure(
+            SongDownloadIdentity {
+                id: "123".to_string(),
+                title: "song".to_string(),
+                artist: "artist".to_string(),
+            },
+            DownloadFailure::Timeout,
+        );
+
+        assert_eq!(result.progress_message(), "✗ song");
+        assert_eq!(
+            result.failure_summary_line().as_deref(),
+            Some("✗ 123 - song - artist — 下载超时")
+        );
+    }
+
+    #[test]
+    fn download_summary_counts_success_without_skipped_or_failed() {
+        let success = DownloadResult::Success {
+            target: AudioFileTarget {
+                path: PathBuf::from("ok.mp3"),
+                display_name: "ok.mp3".to_string(),
+            },
+        };
+        let skipped = DownloadResult::Skipped {
+            target: AudioFileTarget {
+                path: PathBuf::from("skip.mp3"),
+                display_name: "skip.mp3".to_string(),
+            },
+        };
+        let failure = DownloadResult::failure(
+            SongDownloadIdentity {
+                id: "1".to_string(),
+                title: "bad".to_string(),
+                artist: "artist".to_string(),
+            },
+            DownloadFailure::Error("boom".to_string()),
+        );
+        let results = vec![success, skipped, failure];
+        let summary = DownloadSummary::new(&results, results.len());
+
+        assert_eq!(summary.success_count(), 1);
+        assert_eq!(summary.failed_count(), 1);
     }
 }

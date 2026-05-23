@@ -19,7 +19,7 @@ use netease_qq_music_api::{
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use url::{ResourceType, parse_url};
+use url::{ResourceType, resolve_download_request};
 
 #[tokio::main]
 async fn main() {
@@ -33,17 +33,12 @@ async fn run() -> anyhow::Result<()> {
     let args = CliArgs::parse();
 
     let client = MusicClient::new();
-    let mut credentials = auth::load_credentials()?;
+    let mut credential_flow = auth::CredentialFlow::load()?;
 
     match &args.command {
         Some(Command::Login { platform }) => {
             let platform = resolve_platform(*platform).context("未指定平台")?;
-            let token = auth::login_flow(&client, platform).await?;
-            match platform {
-                Platform::Netease => credentials.netease = Some(token),
-                Platform::Tencent => credentials.tencent = Some(token),
-            }
-            auth::save_credentials(&credentials)?;
+            credential_flow.login(&client, platform).await?;
         }
         Some(Command::Completions { shell }) => {
             let mut cmd = CliArgs::command();
@@ -56,37 +51,24 @@ async fn run() -> anyhow::Result<()> {
         }
         None => {
             let input = args.input.as_deref().context("请提供 URL 或 ID")?;
-
-            // URL 解析
-            let (platform, resource_type, id) = if let Some((p, t, id)) = parse_url(input) {
-                let platform = into_api_platform(p);
-                (platform, t, id)
-            } else if let (Some(platform), Some(resource_type)) =
-                (args.platform, args.resource_type)
-            {
-                // 显式参数回退
-                (Platform::from(platform), resource_type, input.to_string())
-            } else {
-                anyhow::bail!("无法解析 URL，请提供 --platform 和 --type 参数");
-            };
+            let request = resolve_download_request(
+                input,
+                args.platform.map(Platform::from),
+                args.resource_type,
+            )?;
 
             let quality: SongQuality = args.quality.into();
             let output = PathBuf::from(&args.output);
             let concurrency = download::validate_concurrency(args.concurrency)?;
 
-            // 检查凭证
-            let token = match auth::ensure_valid_token(&client, &mut credentials, platform).await {
-                Ok(t) => Some(t),
-                Err(e) => {
-                    eprintln!("警告: {}，将尝试无登录下载", e);
-                    None
-                }
-            };
+            let token = credential_flow
+                .download_token(&client, request.platform)
+                .await;
 
             let client = Arc::new(client);
 
             let config = download::DownloadConfig {
-                platform,
+                platform: request.platform,
                 quality,
                 output_dir: output,
                 concurrency,
@@ -94,15 +76,17 @@ async fn run() -> anyhow::Result<()> {
                 save_lrc: args.save_lrc,
             };
 
-            match resource_type {
+            match request.resource_type {
                 ResourceType::Song => {
-                    download::download_single(client, &id, &config, token).await?;
+                    download::download_single(client, &request.id, &config, token).await?;
                 }
                 ResourceType::Album => {
-                    download::download_collection(client, &id, false, &config, token).await?;
+                    download::download_collection(client, &request.id, false, &config, token)
+                        .await?;
                 }
                 ResourceType::Playlist => {
-                    download::download_collection(client, &id, true, &config, token).await?;
+                    download::download_collection(client, &request.id, true, &config, token)
+                        .await?;
                 }
             }
         }
@@ -128,12 +112,5 @@ fn resolve_platform(arg: Option<PlatformArg>) -> Option<Platform> {
                 _ => None,
             }
         }
-    }
-}
-
-fn into_api_platform(p: url::Platform) -> Platform {
-    match p {
-        url::Platform::Netease => Platform::Netease,
-        url::Platform::Tencent => Platform::Tencent,
     }
 }

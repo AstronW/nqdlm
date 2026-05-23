@@ -78,6 +78,28 @@ pub fn detect_extension(url: &str) -> &'static str {
     "mp3"
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioFileTarget {
+    pub path: PathBuf,
+    pub display_name: String,
+}
+
+pub fn plan_audio_file_target(
+    output_dir: &Path,
+    song_name: &str,
+    artist_name: &str,
+    source_url: &str,
+) -> AudioFileTarget {
+    let title_safe = sanitize_filename(song_name);
+    let artist_safe = sanitize_filename(artist_name);
+    let extension = detect_extension(source_url);
+
+    AudioFileTarget {
+        path: output_dir.join(format!("{title_safe} - {artist_safe}.{extension}")),
+        display_name: format!("{song_name} - {artist_name}.{extension}"),
+    }
+}
+
 /// 创建输出目录。如果提供了 collection_name（歌单/专辑名），则创建子目录。
 pub fn create_output_dir(base: &Path, collection_name: Option<&str>) -> PathBuf {
     let dir = match collection_name {
@@ -196,5 +218,31 @@ mod tests {
             detect_extension("https://example.com/stream?key=abc"),
             "mp3"
         );
+    }
+
+    #[test]
+    fn plans_audio_file_target_with_safe_path_and_original_display_name() {
+        let target = plan_audio_file_target(
+            Path::new("/music"),
+            "a/b",
+            "c:d",
+            "https://example.com/song.flac?token=abc",
+        );
+
+        assert_eq!(target.path, Path::new("/music").join("a／b - c：d.flac"));
+        assert_eq!(target.display_name, "a/b - c:d.flac");
+    }
+
+    #[test]
+    fn plans_audio_file_target_with_default_extension() {
+        let target = plan_audio_file_target(
+            Path::new("/music"),
+            "song",
+            "artist",
+            "https://example.com/stream?id=1",
+        );
+
+        assert_eq!(target.path, Path::new("/music").join("song - artist.mp3"));
+        assert_eq!(target.display_name, "song - artist.mp3");
     }
 }

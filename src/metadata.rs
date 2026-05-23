@@ -72,15 +72,59 @@ fn parse_lrc_entries(lrc: &str) -> Vec<(u32, String)> {
     entries
 }
 
+pub struct MetadataWriteRequest<'a> {
+    pub path: &'a Path,
+    pub song: &'a Song,
+    pub lrc: Option<&'a str>,
+    pub cover_bytes: Option<&'a [u8]>,
+    pub save_external_lrc: bool,
+}
+
+pub async fn write_song_metadata(request: MetadataWriteRequest<'_>) {
+    let lrc = request.lrc.unwrap_or("");
+
+    if should_save_external_lrc(request.save_external_lrc, lrc) {
+        if let Err(e) = save_external_lrc(request.path, lrc) {
+            eprintln!("警告: 外部 LRC 写入失败: {e:#}");
+        }
+    }
+
+    if let Err(e) =
+        write_embedded_metadata(request.path, request.song, lrc, request.cover_bytes).await
+    {
+        eprintln!("警告: 元数据写入失败: {e:#}");
+    }
+}
+
+async fn write_embedded_metadata(
+    path: &Path,
+    song: &Song,
+    lrc: &str,
+    cover_bytes: Option<&[u8]>,
+) -> anyhow::Result<()> {
+    let path = path.to_path_buf();
+    let song = song.clone();
+    let lrc = lrc.to_string();
+    let cover_bytes = cover_bytes.map(Vec::from);
+
+    tokio::task::spawn_blocking(move || embed_metadata(&path, &song, &lrc, cover_bytes.as_deref()))
+        .await
+        .context("元数据写入任务失败")?
+}
+
+fn should_save_external_lrc(save_external_lrc: bool, lrc: &str) -> bool {
+    save_external_lrc && !lrc.is_empty()
+}
+
 /// 保存外部 .lrc 文件。
-pub fn save_external_lrc(audio_path: &Path, lrc: &str) -> anyhow::Result<()> {
+fn save_external_lrc(audio_path: &Path, lrc: &str) -> anyhow::Result<()> {
     let lrc_path = audio_path.with_extension("lrc");
     std::fs::write(&lrc_path, lrc).context("写入 LRC 文件失败")?;
     Ok(())
 }
 
 /// 将元数据嵌入音频文件。
-pub fn embed_metadata(
+fn embed_metadata(
     path: &Path,
     song: &Song,
     lrc: &str,
@@ -228,6 +272,13 @@ mod tests {
                 (2_500, String::from("重复歌词"))
             ]
         );
+    }
+
+    #[test]
+    fn external_lrc_requires_flag_and_content() {
+        assert!(should_save_external_lrc(true, "[00:01.00]歌词"));
+        assert!(!should_save_external_lrc(false, "[00:01.00]歌词"));
+        assert!(!should_save_external_lrc(true, ""));
     }
 
     #[test]
