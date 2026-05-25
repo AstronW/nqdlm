@@ -17,6 +17,7 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 struct Credentials {
     netease: Option<LoginToken>,
     tencent: Option<LoginToken>,
@@ -131,10 +132,15 @@ fn credentials_path() -> anyhow::Result<PathBuf> {
 fn load_credentials() -> anyhow::Result<Credentials> {
     let path = credentials_path()?;
     match fs::read_to_string(&path) {
-        Ok(content) => Ok(serde_json::from_str(&content).unwrap_or_default()),
+        Ok(content) => parse_credentials(&content)
+            .with_context(|| format!("凭证文件格式无效: {}", path.display())),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(Credentials::default()),
         Err(e) => Err(e).context("凭证读取失败"),
     }
+}
+
+fn parse_credentials(content: &str) -> anyhow::Result<Credentials> {
+    serde_json::from_str(content).context("凭证 JSON 解析失败")
 }
 
 fn save_credentials(creds: &Credentials) -> anyhow::Result<()> {
@@ -303,6 +309,19 @@ mod tests {
     fn platform_display_uses_domain_names() {
         assert_eq!(platform_display(Platform::Netease), "网易云音乐");
         assert_eq!(platform_display(Platform::Tencent), "QQ 音乐");
+    }
+
+    #[test]
+    fn parse_credentials_rejects_invalid_json() {
+        assert!(parse_credentials("not json").is_err());
+    }
+
+    #[test]
+    fn parse_credentials_defaults_missing_platform_tokens() {
+        let credentials = parse_credentials("{}").unwrap();
+
+        assert!(credentials.netease.is_none());
+        assert!(credentials.tencent.is_none());
     }
 
     #[test]

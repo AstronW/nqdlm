@@ -211,7 +211,9 @@ async fn download_songs(
 
     progress.finish_all();
 
-    DownloadSummary::new(&results, total).print();
+    let summary = DownloadSummary::new(&results, total);
+    summary.print();
+    summary.ensure_no_failures()?;
 
     Ok(())
 }
@@ -536,8 +538,28 @@ impl<'a> DownloadSummary<'a> {
         self.results.iter().filter(|r| r.is_failure()).count()
     }
 
+    fn skipped_count(&self) -> usize {
+        self.results
+            .iter()
+            .filter(|r| matches!(r, DownloadResult::Skipped { .. }))
+            .count()
+    }
+
+    fn ensure_no_failures(&self) -> anyhow::Result<()> {
+        let failed = self.failed_count();
+        if failed > 0 {
+            anyhow::bail!("{failed} 首下载失败");
+        }
+        Ok(())
+    }
+
     fn print(&self) {
-        eprintln!("下载完成: {}/{} 成功", self.success_count(), self.total);
+        eprintln!(
+            "下载完成: {}/{} 成功，{} 首跳过",
+            self.success_count(),
+            self.total,
+            self.skipped_count()
+        );
 
         if self.failed_count() == 0 {
             return;
@@ -632,7 +654,7 @@ mod tests {
     }
 
     #[test]
-    fn download_summary_counts_success_without_skipped_or_failed() {
+    fn download_summary_counts_success_skipped_and_failed_separately() {
         let success = DownloadResult::Success {
             target: AudioFileTarget {
                 path: PathBuf::from("ok.mp3"),
@@ -657,6 +679,40 @@ mod tests {
         let summary = DownloadSummary::new(&results, results.len());
 
         assert_eq!(summary.success_count(), 1);
+        assert_eq!(summary.skipped_count(), 1);
         assert_eq!(summary.failed_count(), 1);
+    }
+
+    #[test]
+    fn download_summary_returns_error_when_any_song_failed() {
+        let failure = DownloadResult::failure(
+            SongDownloadIdentity {
+                id: "1".to_string(),
+                title: "bad".to_string(),
+                artist: "artist".to_string(),
+            },
+            DownloadFailure::Error("boom".to_string()),
+        );
+        let results = vec![failure];
+        let summary = DownloadSummary::new(&results, results.len());
+
+        assert_eq!(
+            summary.ensure_no_failures().unwrap_err().to_string(),
+            "1 首下载失败"
+        );
+    }
+
+    #[test]
+    fn download_summary_allows_skipped_without_failure() {
+        let skipped = DownloadResult::Skipped {
+            target: AudioFileTarget {
+                path: PathBuf::from("skip.mp3"),
+                display_name: "skip.mp3".to_string(),
+            },
+        };
+        let results = vec![skipped];
+        let summary = DownloadSummary::new(&results, results.len());
+
+        assert!(summary.ensure_no_failures().is_ok());
     }
 }

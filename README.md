@@ -32,29 +32,31 @@ cargo build --release
 
 ```bash
 # 从分享链接下载单曲
-nqdlm 'https://music.163.com/#/song?id=108914'
+nqdlm 'NETEASE_SONG_URL_HERE'
 
 # 下载 QQ 音乐歌单
-nqdlm 'https://y.qq.com/n/ryqq_v2/playlist/7702818519'
+nqdlm 'TENCENT_PLAYLIST_URL_HERE'
 
 # 指定输出目录
-nqdlm -o ~/music 'https://music.163.com/#/album?id=12345'
+nqdlm -o ~/music 'NETEASE_ALBUM_URL_HERE'
 
 # 跳过确认提示，直接下载
-nqdlm -y 'https://music.163.com/#/playlist?id=8903867087'
+nqdlm -y 'NETEASE_PLAYLIST_URL_HERE'
 
 # 降低音质以节省空间
-nqdlm -q standard 'https://music.163.com/#/song?id=108914'
+nqdlm -q standard 'NETEASE_SONG_URL_HERE'
 
 # 提高并发数加速下载
-nqdlm -C 10 'https://music.163.com/#/album?id=12345'
+nqdlm -C 10 'NETEASE_ALBUM_URL_HERE'
 
 # 额外保存外部 .lrc 歌词文件
-nqdlm --save-lrc 'https://music.163.com/#/song?id=108914'
+nqdlm --save-lrc 'NETEASE_SONG_URL_HERE'
 
 # 无 URL 时，通过 ID + 参数指定
-nqdlm --platform netease -T song 108914
+nqdlm --platform netease -T song NETEASE_SONG_ID_HERE
 ```
+
+更多常见组合见 [examples/README.md](examples/README.md)。
 
 ### 登录
 
